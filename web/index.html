@@ -57,6 +57,21 @@
       <div id="results"></div>
     </section>
 
+    <!-- 试听播放器（固定底部） -->
+    <div id="preview-player" class="preview-player" hidden>
+      <div class="preview-info">
+        <span class="preview-title" id="preview-title">正在试听</span>
+        <span class="preview-sub" id="preview-sub"></span>
+      </div>
+      <div class="preview-controls">
+        <button id="preview-toggle" class="preview-btn" title="播放/暂停">▶</button>
+        <span class="preview-time" id="preview-time">0:00 / 0:00</span>
+        <input type="range" id="preview-seek" min="0" max="1000" value="0" class="preview-seek" aria-label="进度" />
+        <button id="preview-close" class="preview-btn" title="关闭">✕</button>
+      </div>
+      <audio id="preview-audio" preload="metadata"></audio>
+    </div>
+
     <!-- 任务页 -->
     <section id="view-tasks" class="view">
       <div class="toolbar">

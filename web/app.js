@@ -191,7 +191,7 @@ function renderGroup(platform, list, error) {
 
   const table = document.createElement('table')
   table.innerHTML = `<thead><tr>
-    <th class="chk"></th><th>歌曲</th><th>歌手</th><th>专辑</th><th>时长</th><th>音质</th>
+    <th class="chk"></th><th>歌曲</th><th>歌手</th><th>专辑</th><th>时长</th><th>音质</th><th class="ops">操作</th>
   </tr></thead><tbody></tbody>`
   const tbody = table.querySelector('tbody')
 
@@ -207,7 +207,8 @@ function renderGroup(platform, list, error) {
       <td>${escapeHtml(item.singer)}</td>
       <td>${escapeHtml(item.albumName || '')}</td>
       <td>${escapeHtml(String(item.interval || ''))}</td>
-      <td class="q">${qualities}</td>`
+      <td class="q">${qualities}</td>
+      <td class="ops"><button type="button" class="btn-preview" data-key="${key}">▶ 试听</button></td>`
     tbody.appendChild(tr)
   }
   group.appendChild(table)
@@ -217,6 +218,15 @@ function renderGroup(platform, list, error) {
       if (cb.checked) state.selected.add(cb.dataset.key)
       else state.selected.delete(cb.dataset.key)
       updateSelectedCount()
+    })
+  })
+
+  // 试听按钮：取 128k URL → 经代理播放
+  group.querySelectorAll('.btn-preview').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const it = state.results.find((r) => rowKey(r) === btn.dataset.key)
+      if (!it) return
+      await playPreview(it, btn)
     })
   })
   return group
@@ -760,3 +770,90 @@ async function fetchJSON(url, opts) {
 function escapeHtml(str) {
   return String(str ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
 }
+
+// ---------- 在线试听 ----------
+const preview = {
+  el: $('#preview-player'),
+  audio: $('#preview-audio'),
+  title: $('#preview-title'),
+  sub: $('#preview-sub'),
+  toggle: $('#preview-toggle'),
+  seek: $('#preview-seek'),
+  time: $('#preview-time'),
+  close: $('#preview-close'),
+  currentKey: null,
+  loading: false,
+}
+
+function fmtTime(sec) {
+  if (!isFinite(sec) || sec < 0) sec = 0
+  const m = Math.floor(sec / 60)
+  const s = Math.floor(sec % 60)
+  return `${m}:${String(s).padStart(2, '0')}`
+}
+
+async function playPreview(item, btn) {
+  const key = rowKey(item)
+  if (preview.currentKey === key && !preview.audio.paused) {
+    preview.audio.pause()
+    return
+  }
+  if (preview.currentKey === key) {
+    preview.audio.play().catch(() => toast('播放失败'))
+    return
+  }
+  if (preview.loading) return
+  preview.loading = true
+  const original = btn.textContent
+  btn.textContent = '加载中…'
+  btn.disabled = true
+  try {
+    const r = await fetchJSON('/api/v1/preview', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ platform: item.platform, musicInfo: item }),
+    })
+    preview.title.textContent = `${item.name}${item.singer ? ' - ' + item.singer : ''}`
+    preview.sub.textContent = `${PLATFORM_NAME[r.platform] || r.platform} · ${r.quality}${r.toggled ? ' · 跨平台换源' : ''}`
+    preview.currentKey = key
+    preview.el.hidden = false
+    preview.toggle.textContent = '⏸'
+    // 经服务端代理播放（绕过防盗链）
+    preview.audio.src = `/api/v1/preview/stream?url=${encodeURIComponent(r.url)}`
+    preview.audio.play().catch(() => toast('播放失败'))
+  } catch (err) {
+    toast(`试听失败: ${err.message}`)
+  } finally {
+    preview.loading = false
+    btn.textContent = original
+    btn.disabled = false
+  }
+}
+
+// 播放器控件
+preview.toggle.addEventListener('click', () => {
+  if (preview.audio.paused) { preview.audio.play().catch(() => toast('播放失败')) }
+  else preview.audio.pause()
+})
+preview.close.addEventListener('click', () => {
+  preview.audio.pause()
+  preview.audio.removeAttribute('src')
+  preview.audio.load()
+  preview.el.hidden = true
+  preview.currentKey = null
+  preview.seek.value = 0
+  preview.time.textContent = '0:00 / 0:00'
+})
+preview.audio.addEventListener('play', () => { preview.toggle.textContent = '⏸' })
+preview.audio.addEventListener('pause', () => { preview.toggle.textContent = '▶' })
+preview.audio.addEventListener('ended', () => { preview.toggle.textContent = '▶'; preview.seek.value = 0 })
+preview.audio.addEventListener('loadedmetadata', () => {
+  preview.time.textContent = `0:00 / ${fmtTime(preview.audio.duration)}`
+})
+preview.audio.addEventListener('timeupdate', () => {
+  if (preview.audio.duration) preview.seek.value = (preview.audio.currentTime / preview.audio.duration) * 1000
+  preview.time.textContent = `${fmtTime(preview.audio.currentTime)} / ${fmtTime(preview.audio.duration)}`
+})
+preview.seek.addEventListener('input', () => {
+  if (preview.audio.duration) preview.audio.currentTime = (preview.seek.value / 1000) * preview.audio.duration
+})

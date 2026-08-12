@@ -103,3 +103,30 @@ td.act button { padding: 4px 12px; font-size: 12px; background: #1f6feb; color: 
 .login-err { color: #c22; font-size: 13px; text-align: center; }
 .login-hint { color: #a86500; background: #fff4e0; border: 1px solid #ffe0a3; padding: 8px 10px; border-radius: 8px; font-size: 12px; }
 .tab.logout { margin-left: 12px; color: #ffd4d4; }
+
+/* ===== 在线试听 ===== */
+.btn-preview { padding: 4px 12px; border: 1px solid #d0d5dd; border-radius: 6px; background: #f3f6fa; color: #1f6feb; font-size: 12px; cursor: pointer; white-space: nowrap; transition: background .15s; }
+.btn-preview:hover { background: #e4ebf5; }
+.btn-preview:disabled { opacity: .55; cursor: wait; }
+td.ops { text-align: center; white-space: nowrap; }
+th.ops { width: 86px; text-align: center; }
+
+/* 底部固定播放器 */
+.preview-player {
+  position: fixed; left: 0; right: 0; bottom: 0; z-index: 99;
+  display: flex; align-items: center; gap: 16px;
+  padding: 10px 20px; background: rgba(255,255,255,.96);
+  border-top: 1px solid #e2e5ea; box-shadow: 0 -4px 20px rgba(0,0,0,.06);
+  backdrop-filter: blur(10px); font-size: 13px;
+}
+.preview-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.preview-title { font-weight: 600; color: #222; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.preview-sub { color: #8a9099; font-size: 11px; }
+.preview-controls { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+.preview-btn {
+  width: 32px; height: 32px; border: 1px solid #d5d9e0; border-radius: 50%;
+  background: #f5f7fa; color: #333; font-size: 13px; cursor: pointer; line-height: 1;
+}
+.preview-btn:hover { background: #e8ecf2; }
+.preview-seek { width: 200px; accent-color: #1f6feb; }
+.preview-time { color: #666; font-size: 12px; font-variant-numeric: tabular-nums; min-width: 86px; text-align: center; }

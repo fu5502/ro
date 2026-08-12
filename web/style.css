@@ -130,3 +130,7 @@ th.ops { width: 86px; text-align: center; }
 .preview-btn:hover { background: #e8ecf2; }
 .preview-seek { width: 200px; accent-color: #1f6feb; }
 .preview-time { color: #666; font-size: 12px; font-variant-numeric: tabular-nums; min-width: 86px; text-align: center; }
+
+/* 队列播放 */
+.preview-queue { color: #8a9099; font-size: 11px; font-variant-numeric: tabular-nums; min-width: 30px; text-align: center; }
+.preview-btn[hidden] { display: none; }

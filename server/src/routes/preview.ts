@@ -2,12 +2,17 @@
  * 在线试听路由
  *   POST /api/v1/preview         取 128k 试听 URL（复用 orchestrator 取 URL 逻辑，不落盘）
  *   GET  /api/v1/preview/stream  代理中转音频流（绕过音源防盗链 Referer/UA 限制）
+ *   GET  /api/v1/preview/local   本地已下载文件试听（按任务 ID 取文件流）
  */
-import type { FastifyInstance, FastifyRequest } from 'fastify'
+import type { FastifyInstance } from 'fastify'
 import { orchestrator } from '../core/orchestrator/index.js'
 import { isPlatform, ALL_PLATFORMS } from '../core/search/index.js'
 import type { MusicInfo } from '../core/adapters/common.js'
 import { logger } from '../core/logger.js'
+import { taskStore } from '../core/db/index.js'
+import { config } from '../core/config.js'
+import fs from 'node:fs'
+import path from 'node:path'
 
 interface PreviewBody {
   platform?: string
@@ -87,5 +92,70 @@ export async function previewRoutes(app: FastifyInstance): Promise<void> {
       logger.warn({ target, error }, '[preview] stream proxy failed')
       return reply.code(502).send({ error: `音频流代理失败: ${error}` })
     }
+  })
+
+  // 本地已下载文件试听：按任务 ID 定位文件，流式返回（支持 Range 拖动进度）
+  app.get<{ Querystring: { id?: string } }>('/api/v1/preview/local', async (req, reply) => {
+    const taskId = req.query.id
+    if (!taskId) return reply.code(400).send({ error: 'id query param is required' })
+
+    const row = taskStore.get(taskId)
+    if (!row || !row.file_path) return reply.code(404).send({ error: 'task not found or no file' })
+    const status = row.status
+    if (status !== 'completed' && status !== 'completed_with_warnings') {
+      return reply.code(409).send({ error: 'task not completed yet' })
+    }
+
+    const filePath = row.file_path
+    // 安全校验：只允许读取下载目录内的文件，防路径穿越
+    const downloadDir = path.resolve(config.download.dir)
+    const resolved = path.resolve(filePath)
+    if (resolved !== downloadDir && !resolved.startsWith(downloadDir + path.sep)) {
+      logger.warn({ taskId, filePath }, '[preview] local path outside download dir, blocked')
+      return reply.code(403).send({ error: 'path not allowed' })
+    }
+
+    let stat: fs.Stats
+    try {
+      stat = fs.statSync(resolved)
+      if (!stat.isFile()) return reply.code(404).send({ error: 'not a file' })
+    } catch {
+      return reply.code(404).send({ error: 'file not found' })
+    }
+
+    // Range 支持（<audio> 拖动进度条会发 Range 请求）
+    const range = req.headers.range
+    const size = stat.size
+    const ext = path.extname(resolved).toLowerCase()
+    const contentType =
+      ext === '.flac' ? 'audio/flac'
+      : ext === '.m4a' ? 'audio/mp4'
+      : ext === '.wav' ? 'audio/wav'
+      : 'audio/mpeg'
+
+    if (range) {
+      const m = /bytes=(\d*)-(\d*)/.exec(range)
+      if (m) {
+        let start = m[1] ? parseInt(m[1], 10) : 0
+        let end = m[2] ? parseInt(m[2], 10) : size - 1
+        if (Number.isNaN(start)) start = 0
+        if (Number.isNaN(end)) end = size - 1
+        if (start > end || start >= size) return reply.code(416).send({ error: 'range not satisfiable' })
+        end = Math.min(end, size - 1)
+        reply.code(206)
+        reply.header('Content-Range', `bytes ${start}-${end}/${size}`)
+        reply.header('Content-Length', String(end - start + 1))
+        reply.header('Accept-Ranges', 'bytes')
+        reply.header('Content-Type', contentType)
+        reply.header('Cache-Control', 'no-store')
+        return reply.send(fs.createReadStream(resolved, { start, end }))
+      }
+    }
+
+    reply.header('Content-Type', contentType)
+    reply.header('Content-Length', String(size))
+    reply.header('Accept-Ranges', 'bytes')
+    reply.header('Cache-Control', 'no-store')
+    return reply.send(fs.createReadStream(resolved))
   })
 }

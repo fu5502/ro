@@ -57,16 +57,19 @@
       <div id="results"></div>
     </section>
 
-    <!-- 试听播放器（固定底部） -->
+    <!-- 试听播放器（固定底部，支持歌单队列播放） -->
     <div id="preview-player" class="preview-player" hidden>
       <div class="preview-info">
         <span class="preview-title" id="preview-title">正在试听</span>
         <span class="preview-sub" id="preview-sub"></span>
       </div>
       <div class="preview-controls">
+        <button id="preview-prev" class="preview-btn" title="上一首" hidden>⏮</button>
         <button id="preview-toggle" class="preview-btn" title="播放/暂停">▶</button>
+        <button id="preview-next" class="preview-btn" title="下一首" hidden>⏭</button>
         <span class="preview-time" id="preview-time">0:00 / 0:00</span>
         <input type="range" id="preview-seek" min="0" max="1000" value="0" class="preview-seek" aria-label="进度" />
+        <span class="preview-queue" id="preview-queue"></span>
         <button id="preview-close" class="preview-btn" title="关闭">✕</button>
       </div>
       <audio id="preview-audio" preload="metadata"></audio>

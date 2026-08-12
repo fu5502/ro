@@ -371,12 +371,27 @@ async function openPlaylist(id) {
       <tr>
         <td>${escapeHtml(it.name)}</td><td>${escapeHtml(it.singer)}</td>
         <td>${PLATFORM_NAME[it.platform] || it.platform}</td>
-        <td class="act"><button data-song='${encodeURIComponent(JSON.stringify({ platform: it.platform, musicInfo: it.musicInfo }))}'>下载</button>
-        <button data-rm="${it.id}">移除</button></td>
+        <td class="act">
+          <button class="btn-preview" data-prev='${encodeURIComponent(JSON.stringify({ platform: it.platform, musicInfo: it.musicInfo }))}'>▶ 试听</button>
+          <button data-song='${encodeURIComponent(JSON.stringify({ platform: it.platform, musicInfo: it.musicInfo }))}'>下载</button>
+          <button data-rm="${it.id}">移除</button>
+        </td>
       </tr>`).join('')
     detail.innerHTML = `
-      <h3 style="margin:16px 0 10px">${escapeHtml(p.name)} · ${p.items.length} 首</h3>
+      <h3 style="margin:16px 0 10px">${escapeHtml(p.name)} · ${p.items.length} 首
+        ${p.items.length ? `<button class="btn-preview" id="play-all" style="margin-left:12px">▶ 播放全部</button>` : ''}
+      </h3>
       ${p.items.length ? `<table><thead><tr><th>歌曲</th><th>歌手</th><th>平台</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table>` : '<div class="empty">空歌单，去搜索页勾选歌曲「加入歌单」</div>'}`
+    const playAllBtn = detail.querySelector('#play-all')
+    if (playAllBtn) playAllBtn.addEventListener('click', () => playPlaylist(p.items || []))
+    detail.querySelectorAll('[data-prev]').forEach((b) => b.addEventListener('click', async () => {
+      const payload = JSON.parse(decodeURIComponent(b.dataset.prev))
+      const btn = b
+      btn.disabled = true
+      try { await playPreview(payload.musicInfo, btn, payload.platform) }
+      catch (err) { toast(err.message) }
+      finally { btn.disabled = false }
+    }))
     detail.querySelectorAll('[data-song]').forEach((b) => b.addEventListener('click', async () => {
       const payload = JSON.parse(decodeURIComponent(b.dataset.song))
       try { await fetchJSON('/api/v1/download', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...payload, quality: $('#quality').value }) }); toast('已提交下载') }
@@ -422,13 +437,15 @@ function renderTasks(tasks) {
     const actions = (t.status === 'failed' || t.status === 'canceled' || t.status === 'completed_with_warnings')
       ? `<button data-retry="${t.id}">重试</button> `
       : (t.status === 'pending' || t.status === 'active') ? `<button data-cancel="${t.id}">取消</button> ` : ''
+    const canPlay = t.status === 'completed' || t.status === 'completed_with_warnings'
+    const playBtn = canPlay ? `<button class="btn-preview" data-play="${t.id}" data-name="${escapeHtml(t.name)}" data-singer="${escapeHtml(t.singer)}">▶ 试听</button> ` : ''
     tr.innerHTML = `
       <td>${escapeHtml(t.name)} - ${escapeHtml(t.singer)}</td>
       <td>${PLATFORM_NAME[t.platform] || t.platform}</td>
       <td>${q}${t.actualSource ? ` <span class="badge q">${escapeHtml(t.actualSource)}</span>` : ''}</td>
       <td><span class="st ${t.status}">${statusLabel(t.status)}${warn}</span></td>
       <td>${t.progress || 0}%<div class="progress-bar"><div style="width:${t.progress || 0}%"></div></div></td>
-      <td class="act">${actions}<button data-del="${t.id}">删除</button></td>`
+      <td class="act">${playBtn}${actions}<button data-del="${t.id}">删除</button></td>`
     tbody.appendChild(tr)
   }
   const container = $('#tasks')
@@ -438,6 +455,8 @@ function renderTasks(tasks) {
   container.querySelectorAll('[data-retry]').forEach((b) => b.addEventListener('click', () => act(`/api/v1/tasks/${b.dataset.retry}/retry`, 'POST', '已重新入队')))
   container.querySelectorAll('[data-cancel]').forEach((b) => b.addEventListener('click', () => act(`/api/v1/tasks/${b.dataset.cancel}/cancel`, 'POST', '已取消')))
   container.querySelectorAll('[data-del]').forEach((b) => b.addEventListener('click', () => act(`/api/v1/tasks/${b.dataset.del}`, 'DELETE', '已删除')))
+  // 本地文件试听
+  container.querySelectorAll('[data-play]').forEach((b) => b.addEventListener('click', () => playLocal(b.dataset.play, b.dataset.name, b.dataset.singer, b)))
 }
 
 async function act(url, method, okMsg, after) {
@@ -771,18 +790,23 @@ function escapeHtml(str) {
   return String(str ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
 }
 
-// ---------- 在线试听 ----------
+// ---------- 在线试听 / 歌单播放 ----------
 const preview = {
   el: $('#preview-player'),
   audio: $('#preview-audio'),
   title: $('#preview-title'),
   sub: $('#preview-sub'),
   toggle: $('#preview-toggle'),
+  prev: $('#preview-prev'),
+  next: $('#preview-next'),
   seek: $('#preview-seek'),
   time: $('#preview-time'),
+  queueEl: $('#preview-queue'),
   close: $('#preview-close'),
   currentKey: null,
   loading: false,
+  queue: [],      // 队列：{ name, singer, platform, musicInfo, taskId? }（taskId 存在表示本地文件）
+  queueIndex: -1, // 当前播放索引
 }
 
 function fmtTime(sec) {
@@ -792,8 +816,84 @@ function fmtTime(sec) {
   return `${m}:${String(s).padStart(2, '0')}`
 }
 
-async function playPreview(item, btn) {
-  const key = rowKey(item)
+function queueKey(item) {
+  return item.taskId ? `local:${item.taskId}` : `${item.platform}:${item.musicInfo.songmid}`
+}
+
+// 更新播放器 UI：队列进度 + 上/下一首按钮显隐
+function renderQueueUI() {
+  const hasQueue = preview.queue.length > 1
+  preview.prev.hidden = !hasQueue
+  preview.next.hidden = !hasQueue
+  preview.queueEl.textContent = hasQueue ? `${preview.queueIndex + 1}/${preview.queue.length}` : ''
+}
+
+// 播放队列中某一首（内部：取 URL → 播放）
+async function playQueueItem(index) {
+  if (index < 0 || index >= preview.queue.length) return false
+  const item = preview.queue[index]
+  preview.queueIndex = index
+  preview.loading = true
+  renderQueueUI()
+  try {
+    let src, sub
+    if (item.taskId) {
+      // 本地已下载文件
+      src = `/api/v1/preview/local?id=${encodeURIComponent(item.taskId)}`
+      sub = '本地文件'
+      preview.currentKey = queueKey(item)
+    } else {
+      // 在线取 128k URL
+      const r = await fetchJSON('/api/v1/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ platform: item.platform, musicInfo: item.musicInfo }),
+      })
+      src = `/api/v1/preview/stream?url=${encodeURIComponent(r.url)}`
+      sub = `${PLATFORM_NAME[r.platform] || r.platform} · ${r.quality}${r.toggled ? ' · 跨平台换源' : ''}`
+      preview.currentKey = queueKey(item)
+    }
+    preview.title.textContent = `${item.name}${item.singer ? ' - ' + item.singer : ''}`
+    preview.sub.textContent = sub
+    preview.el.hidden = false
+    preview.toggle.textContent = '⏸'
+    preview.audio.src = src
+    await preview.audio.play()
+    return true
+  } catch (err) {
+    toast(`播放失败: ${err.message}`)
+    return false
+  } finally {
+    preview.loading = false
+  }
+}
+
+// 下一首 / 上一首
+async function playNext(auto = false) {
+  if (!preview.queue.length) return
+  const nextIdx = preview.queueIndex + 1
+  if (nextIdx >= preview.queue.length) {
+    if (auto) { // 播完自动到末尾就停
+      preview.toggle.textContent = '▶'
+      preview.seek.value = 0
+      return
+    }
+    preview.queueIndex = 0 // 手动下一首：循环
+  } else {
+    preview.queueIndex = nextIdx
+  }
+  await playQueueItem(preview.queueIndex)
+}
+async function playPrev() {
+  if (!preview.queue.length) return
+  preview.queueIndex = preview.queueIndex <= 0 ? preview.queue.length - 1 : preview.queueIndex - 1
+  await playQueueItem(preview.queueIndex)
+}
+
+// 单曲试听（搜索页/歌单单曲）—— 清空队列，只播这一首
+async function playPreview(item, btn, platformOverride) {
+  const platform = platformOverride || item.platform
+  const key = `${platform}:${item.songmid}`
   if (preview.currentKey === key && !preview.audio.paused) {
     preview.audio.pause()
     return
@@ -803,31 +903,59 @@ async function playPreview(item, btn) {
     return
   }
   if (preview.loading) return
-  preview.loading = true
   const original = btn.textContent
   btn.textContent = '加载中…'
   btn.disabled = true
   try {
-    const r = await fetchJSON('/api/v1/preview', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ platform: item.platform, musicInfo: item }),
-    })
-    preview.title.textContent = `${item.name}${item.singer ? ' - ' + item.singer : ''}`
-    preview.sub.textContent = `${PLATFORM_NAME[r.platform] || r.platform} · ${r.quality}${r.toggled ? ' · 跨平台换源' : ''}`
-    preview.currentKey = key
-    preview.el.hidden = false
-    preview.toggle.textContent = '⏸'
-    // 经服务端代理播放（绕过防盗链）
-    preview.audio.src = `/api/v1/preview/stream?url=${encodeURIComponent(r.url)}`
-    preview.audio.play().catch(() => toast('播放失败'))
-  } catch (err) {
-    toast(`试听失败: ${err.message}`)
+    preview.queue = [{ name: item.name, singer: item.singer, platform, musicInfo: item }]
+    preview.queueIndex = -1
+    const ok = await playQueueItem(0)
+    if (!ok) { preview.queue = []; preview.queueIndex = -1; renderQueueUI() }
   } finally {
-    preview.loading = false
     btn.textContent = original
     btn.disabled = false
   }
+}
+
+// 本地已下载文件试听（任务页）—— 单曲模式
+async function playLocal(taskId, name, singer, btn) {
+  const key = `local:${taskId}`
+  if (preview.currentKey === key && !preview.audio.paused) {
+    preview.audio.pause()
+    return
+  }
+  if (preview.currentKey === key) {
+    preview.audio.play().catch(() => toast('播放失败'))
+    return
+  }
+  if (preview.loading) return
+  const original = btn.textContent
+  btn.textContent = '加载中…'
+  btn.disabled = true
+  try {
+    preview.queue = [{ name, singer, taskId }]
+    preview.queueIndex = -1
+    const ok = await playQueueItem(0)
+    if (!ok) { preview.queue = []; preview.queueIndex = -1; renderQueueUI() }
+  } finally {
+    btn.textContent = original
+    btn.disabled = false
+  }
+}
+
+// 播放整张歌单
+async function playPlaylist(items) {
+  if (!items || !items.length) return toast('歌单为空')
+  if (preview.loading) return
+  preview.queue = items.map((it) => ({
+    name: it.name,
+    singer: it.singer,
+    platform: it.platform,
+    musicInfo: it.musicInfo,
+  }))
+  preview.queueIndex = -1
+  const ok = await playQueueItem(0)
+  if (!ok) { preview.queue = []; preview.queueIndex = -1; renderQueueUI() }
 }
 
 // 播放器控件
@@ -835,18 +963,31 @@ preview.toggle.addEventListener('click', () => {
   if (preview.audio.paused) { preview.audio.play().catch(() => toast('播放失败')) }
   else preview.audio.pause()
 })
+preview.next.addEventListener('click', () => playNext(false))
+preview.prev.addEventListener('click', () => playPrev())
 preview.close.addEventListener('click', () => {
   preview.audio.pause()
   preview.audio.removeAttribute('src')
   preview.audio.load()
   preview.el.hidden = true
   preview.currentKey = null
+  preview.queue = []
+  preview.queueIndex = -1
+  renderQueueUI()
   preview.seek.value = 0
   preview.time.textContent = '0:00 / 0:00'
 })
 preview.audio.addEventListener('play', () => { preview.toggle.textContent = '⏸' })
 preview.audio.addEventListener('pause', () => { preview.toggle.textContent = '▶' })
-preview.audio.addEventListener('ended', () => { preview.toggle.textContent = '▶'; preview.seek.value = 0 })
+preview.audio.addEventListener('ended', () => {
+  // 队列模式：自动播下一首；单曲模式：停止
+  if (preview.queue.length > 1 && preview.queueIndex < preview.queue.length - 1) {
+    playNext(true)
+  } else {
+    preview.toggle.textContent = '▶'
+    preview.seek.value = 0
+  }
+})
 preview.audio.addEventListener('loadedmetadata', () => {
   preview.time.textContent = `0:00 / ${fmtTime(preview.audio.duration)}`
 })

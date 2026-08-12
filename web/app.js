@@ -347,6 +347,7 @@ function renderPlaylists(pls) {
         <div><b>${escapeHtml(p.name)}</b> <span class="badge">${p.count} 首</span></div>
         <div class="src-act">
           <button data-open="${p.id}">查看</button>
+          <button class="btn-preview" data-play="${p.id}">▶ 播放全部</button>
           <button data-dl="${p.id}">整单下载</button>
           <button data-del="${p.id}">删除</button>
         </div>
@@ -355,6 +356,15 @@ function renderPlaylists(pls) {
     c.appendChild(card)
   }
   c.querySelectorAll('[data-open]').forEach((b) => b.addEventListener('click', () => openPlaylist(b.dataset.open)))
+  c.querySelectorAll('[data-play]').forEach((b) => b.addEventListener('click', async () => {
+    const btn = b
+    btn.disabled = true
+    try {
+      const p = await fetchJSON(`/api/v1/playlists/${btn.dataset.play}`)
+      playPlaylist(p.items || [])
+    } catch (err) { toast(err.message) }
+    finally { btn.disabled = false }
+  }))
   c.querySelectorAll('[data-dl]').forEach((b) => b.addEventListener('click', async () => {
     try { const r = await fetchJSON(`/api/v1/playlists/${b.dataset.dl}/download`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ quality: $('#quality').value }) }); toast(`已提交 ${r.acceptedCount} 首`) }
     catch (err) { toast(err.message) }
@@ -378,12 +388,8 @@ async function openPlaylist(id) {
         </td>
       </tr>`).join('')
     detail.innerHTML = `
-      <h3 style="margin:16px 0 10px">${escapeHtml(p.name)} · ${p.items.length} 首
-        ${p.items.length ? `<button class="btn-preview" id="play-all" style="margin-left:12px">▶ 播放全部</button>` : ''}
-      </h3>
+      <h3 style="margin:16px 0 10px">${escapeHtml(p.name)} · ${p.items.length} 首</h3>
       ${p.items.length ? `<table><thead><tr><th>歌曲</th><th>歌手</th><th>平台</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table>` : '<div class="empty">空歌单，去搜索页勾选歌曲「加入歌单」</div>'}`
-    const playAllBtn = detail.querySelector('#play-all')
-    if (playAllBtn) playAllBtn.addEventListener('click', () => playPlaylist(p.items || []))
     detail.querySelectorAll('[data-prev]').forEach((b) => b.addEventListener('click', async () => {
       const payload = JSON.parse(decodeURIComponent(b.dataset.prev))
       const btn = b

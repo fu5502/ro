@@ -7,6 +7,11 @@ auth:
   webLogin:
     username: admin
     password: admin
+  # 普通账号列表（仅支持搜索、只读歌单与下载到本地，不可操作 NAS 下载及系统设置）
+  users: []
+  #  - username: guest
+  #    password: guest_password
+  #    role: user
 download:
   dir: data/downloads
   concurrency: 3

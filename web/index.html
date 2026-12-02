@@ -11,16 +11,19 @@
     <h1>Ro 音乐下载</h1>
     <nav>
       <a href="#" class="tab active" data-tab="search">搜索</a>
-      <a href="#" class="tab" data-tab="tasks">下载任务</a>
-      <a href="#" class="tab" data-tab="sources">音源管理</a>
+      <a href="#" class="tab" data-tab="tasks" data-admin-only="1">下载任务</a>
+      <a href="#" class="tab" data-tab="sources" data-admin-only="1">音源管理</a>
       <a href="#" class="tab" data-tab="playlists">歌单</a>
-      <a href="#" class="tab" data-tab="settings">设置</a>
-      <a href="#" class="tab" data-tab="health">健康</a>
+      <a href="#" class="tab" data-tab="settings" data-admin-only="1">设置</a>
+      <a href="#" class="tab" data-tab="health" data-admin-only="1">健康</a>
+      <span id="user-badge" class="user-badge" hidden></span>
       <a href="#" id="logout-btn" class="tab logout" hidden>登出</a>
     </nav>
   </header>
 
   <main>
+    <div id="local-dl-bar" class="local-dl-bar" hidden></div>
+
     <!-- 搜索页 -->
     <section id="view-search" class="view active">
       <form id="search-form" class="search-bar">
@@ -49,16 +52,17 @@
       <div class="toolbar" id="search-toolbar" hidden>
         <label class="chk-all"><input type="checkbox" id="check-all" /> 全选</label>
         <span id="selected-count">已选 0 首</span>
-        <button id="batch-download" disabled>批量下载选中</button>
-        <button id="batch-add-playlist" disabled>加入歌单</button>
+        <button id="batch-local-download" disabled>批量下载到本地</button>
+        <button id="batch-download" data-admin-only="1" disabled>批量下载到 NAS</button>
+        <button id="batch-add-playlist" data-admin-only="1" disabled>加入歌单</button>
       </div>
 
       <div id="search-status" class="status"></div>
       <div id="results"></div>
     </section>
 
-    <!-- 任务页 -->
-    <section id="view-tasks" class="view">
+    <!-- 任务页（仅管理员） -->
+    <section id="view-tasks" class="view" data-admin-only="1">
       <div class="toolbar">
         <button id="refresh-tasks">刷新</button>
         <span id="tasks-summary"></span>
@@ -66,8 +70,8 @@
       <div id="tasks"></div>
     </section>
 
-    <!-- 音源管理页 -->
-    <section id="view-sources" class="view">
+    <!-- 音源管理页（仅管理员） -->
+    <section id="view-sources" class="view" data-admin-only="1">
       <div class="import-panel">
         <div class="import-block">
           <h4>在线 URL 导入</h4>
@@ -91,11 +95,12 @@
       </div>
       <div id="sources"></div>
     </section>
-    <!-- 歌单页 -->
+
+    <!-- 歌单页（普通账号只读 + 本地下载） -->
     <section id="view-playlists" class="view">
       <div class="toolbar">
-        <input type="text" id="new-playlist-name" placeholder="新歌单名称" class="name-in" />
-        <button id="create-playlist">创建歌单</button>
+        <input type="text" id="new-playlist-name" placeholder="新歌单名称" class="name-in" data-admin-only="1" />
+        <button id="create-playlist" data-admin-only="1">创建歌单</button>
         <button id="refresh-playlists">刷新</button>
         <span id="playlists-summary"></span>
       </div>
@@ -103,13 +108,13 @@
       <div id="playlist-detail" hidden></div>
     </section>
 
-    <!-- 设置页 -->
-    <section id="view-settings" class="view">
+    <!-- 设置页（仅管理员） -->
+    <section id="view-settings" class="view" data-admin-only="1">
       <div id="settings-body"><div class="empty">加载中…</div></div>
     </section>
 
-    <!-- 健康状态页 -->
-    <section id="view-health" class="view">
+    <!-- 健康状态页（仅管理员） -->
+    <section id="view-health" class="view" data-admin-only="1">
       <div class="toolbar">
         <button id="run-smoke">立即冒烟测试</button>
         <button id="refresh-health">刷新</button>

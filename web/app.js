@@ -4,31 +4,141 @@ const $ = (sel) => document.querySelector(sel)
 const $$ = (sel) => Array.from(document.querySelectorAll(sel))
 
 const state = {
-  results: [],       // 扁平化的歌曲列表（含 platform）
+  results: [],         // 扁平化的歌曲列表（含 platform）
   selected: new Set(), // 选中项 key
   quality: 'flac',
   tasksTimer: null,
+  role: 'admin',
+  username: '',
+  authReady: false,
 }
 
 const PLATFORM_NAME = { kw: '酷我', kg: '酷狗', tx: 'QQ音乐', wy: '网易云', mg: '咪咕' }
+
+function isAdmin() {
+  return state.role !== 'user'
+}
 
 function toast(msg) {
   const el = $('#toast')
   el.textContent = msg
   el.hidden = false
   clearTimeout(toast._t)
-  toast._t = setTimeout(() => { el.hidden = true }, 2600)
+  toast._t = setTimeout(() => { el.hidden = true }, 2800)
 }
 
 function rowKey(item) {
   return `${item.platform}:${item.songmid}`
 }
 
+function triggerBrowserDownload(token) {
+  const a = document.createElement('a')
+  a.href = `/api/v1/local-download/file/${encodeURIComponent(token)}`
+  a.style.display = 'none'
+  document.body.appendChild(a)
+  a.click()
+  setTimeout(() => a.remove(), 1000)
+}
+
+function setLocalDownloadBanner(text, isError = false) {
+  const bar = $('#local-dl-bar')
+  if (!text) {
+    bar.hidden = true
+    bar.textContent = ''
+    bar.classList.remove('err')
+    return
+  }
+  bar.hidden = false
+  bar.classList.toggle('err', isError)
+  bar.textContent = text
+}
+
+async function downloadSingleToLocal(platform, musicInfo, btn) {
+  const quality = $('#quality').value || state.quality
+  const origText = btn ? btn.textContent : ''
+  if (btn) { btn.disabled = true; btn.textContent = '准备中…' }
+  try {
+    const r = await fetchJSON('/api/v1/local-download', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ platform, musicInfo, quality }),
+    })
+    triggerBrowserDownload(r.token)
+    toast(`开始下载: ${r.fileName}`)
+  } catch (err) {
+    toast(`本地下载失败: ${err.message}`)
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = origText }
+  }
+}
+
+async function pollLocalBatchJob(jobId) {
+  while (true) {
+    await new Promise((r) => setTimeout(r, 1000))
+    const job = await fetchJSON(`/api/v1/local-download/jobs/${encodeURIComponent(jobId)}`)
+    if (job.status === 'pending' || job.status === 'processing') {
+      const done = job.completed + job.failed
+      const cur = job.currentName ? ` · 正在处理: ${job.currentName}` : ''
+      setLocalDownloadBanner(`正在准备本地下载 (${done}/${job.total}${job.failed ? `，失败 ${job.failed}` : ''})${cur}`)
+      continue
+    }
+    if (job.status === 'ready') {
+      triggerBrowserDownload(job.token)
+      const failNote = job.failed ? `（${job.failed} 首失败已跳过）` : ''
+      setLocalDownloadBanner(`打包完成，开始下载：${job.fileName}${failNote}`)
+      setTimeout(() => setLocalDownloadBanner(''), 8000)
+      return
+    }
+    setLocalDownloadBanner(`本地打包失败：${job.error || '未知错误'}`, true)
+    return
+  }
+}
+
+async function startBatchLocalDownload(items, archiveName, btn) {
+  const quality = $('#quality').value || state.quality
+  if (btn) btn.disabled = true
+  try {
+    const r = await fetchJSON('/api/v1/local-download/batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ items, quality, archiveName }),
+    })
+    setLocalDownloadBanner(`已启动本地下载打包（共 ${r.total} 首）…`)
+    await pollLocalBatchJob(r.jobId)
+  } catch (err) {
+    setLocalDownloadBanner(`本地打包失败：${err.message}`, true)
+    toast(`批量本地下载失败: ${err.message}`)
+  } finally {
+    if (btn) btn.disabled = false
+  }
+}
+
+async function startPlaylistLocalDownload(playlistId, btn) {
+  const quality = $('#quality').value || state.quality
+  if (btn) btn.disabled = true
+  try {
+    const r = await fetchJSON(`/api/v1/playlists/${encodeURIComponent(playlistId)}/local-download`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ quality }),
+    })
+    setLocalDownloadBanner(`已启动歌单本地打包（共 ${r.total} 首）…`)
+    await pollLocalBatchJob(r.jobId)
+  } catch (err) {
+    setLocalDownloadBanner(`歌单本地打包失败：${err.message}`, true)
+    toast(`歌单下载失败: ${err.message}`)
+  } finally {
+    if (btn) btn.disabled = false
+  }
+}
+
 // ---------- 视图切换 ----------
 $$('.tab').forEach((tab) => {
+  if (!tab.dataset.tab) return
   tab.addEventListener('click', (e) => {
     e.preventDefault()
     const name = tab.dataset.tab
+    if (!isAdmin() && tab.dataset.adminOnly === '1') return
     $$('.tab').forEach((t) => t.classList.toggle('active', t === tab))
     $$('.view').forEach((v) => v.classList.remove('active'))
     $(`#view-${name}`).classList.add('active')
@@ -57,7 +167,6 @@ $('#search-form').addEventListener('submit', async (e) => {
 
   try {
     if (searchType === 'songlist') {
-      // 歌单维度搜索
       if (platform === 'aggregate') {
         const r = await fetchJSON(`/api/v1/search/songlist/aggregate?keyword=${encodeURIComponent(keyword)}&page=1`)
         renderSongListAggregate(r)
@@ -133,7 +242,6 @@ async function openSongListDetail(platform, id, name) {
   $('#search-status').textContent = `加载歌单「${name}」…`
   try {
     const d = await fetchJSON(`/api/v1/search/songlist/detail?platform=${platform}&id=${encodeURIComponent(id)}`)
-    // 复用歌曲搜索的渲染 + 批量下载/加歌单能力
     $('#results').innerHTML = ''
     state.results = []
     state.selected.clear()
@@ -146,7 +254,7 @@ async function openSongListDetail(platform, id, name) {
     $('#results').appendChild(back)
     $('#results').appendChild(renderGroup(platform, d.list, null))
     finalizeSearch(d.list.length)
-    $('#search-status').textContent = `${d.info?.name || name} · 共 ${d.list.length} 首（可勾选批量下载 / 加入歌单）`
+    $('#search-status').textContent = `${d.info?.name || name} · 共 ${d.list.length} 首（可直接下载到本地或勾选批量下载）`
   } catch (err) {
     $('#search-status').textContent = `歌单详情加载失败: ${err.message}`
   }
@@ -191,7 +299,7 @@ function renderGroup(platform, list, error) {
 
   const table = document.createElement('table')
   table.innerHTML = `<thead><tr>
-    <th class="chk"></th><th>歌曲</th><th>歌手</th><th>专辑</th><th>时长</th><th>音质</th>
+    <th class="chk"></th><th>歌曲</th><th>歌手</th><th>专辑</th><th>时长</th><th>音质</th><th>操作</th>
   </tr></thead><tbody></tbody>`
   const tbody = table.querySelector('tbody')
 
@@ -207,7 +315,11 @@ function renderGroup(platform, list, error) {
       <td>${escapeHtml(item.singer)}</td>
       <td>${escapeHtml(item.albumName || '')}</td>
       <td>${escapeHtml(String(item.interval || ''))}</td>
-      <td class="q">${qualities}</td>`
+      <td class="q">${qualities}</td>
+      <td class="act"><button type="button" data-local-dl="${key}">下载到本地</button></td>`
+    tr.querySelector('[data-local-dl]').addEventListener('click', (e) => {
+      downloadSingleToLocal(item.platform, item, e.currentTarget)
+    })
     tbody.appendChild(tr)
   }
   group.appendChild(table)
@@ -236,6 +348,7 @@ $('#check-all').addEventListener('change', (e) => {
 function updateSelectedCount() {
   const n = state.selected.size
   $('#selected-count').textContent = `已选 ${n} 首`
+  $('#batch-local-download').disabled = n === 0
   $('#batch-download').disabled = n === 0
   $('#batch-add-playlist').disabled = n === 0
 }
@@ -244,7 +357,20 @@ function selectedItems() {
   return state.results.filter((it) => state.selected.has(rowKey(it)))
 }
 
+$('#batch-local-download').addEventListener('click', async () => {
+  const quality = $('#quality').value || state.quality
+  const items = selectedItems().map((it) => ({ platform: it.platform, musicInfo: it, quality }))
+  if (!items.length) return
+  const kw = $('#keyword').value.trim() || 'ro-music'
+  await startBatchLocalDownload(items, kw, $('#batch-local-download'))
+  state.selected.clear()
+  $$('#results input[type=checkbox]').forEach((cb) => (cb.checked = false))
+  $('#check-all').checked = false
+  updateSelectedCount()
+})
+
 $('#batch-download').addEventListener('click', async () => {
+  if (!isAdmin()) return
   const items = state.results
     .filter((it) => state.selected.has(rowKey(it)))
     .map((it) => ({ platform: it.platform, musicInfo: it, quality: state.quality }))
@@ -256,7 +382,7 @@ $('#batch-download').addEventListener('click', async () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ items, quality: state.quality }),
     })
-    toast(`已提交 ${r.acceptedCount} 首${r.rejectedCount ? `，${r.rejectedCount} 首被拒` : ''}`)
+    toast(`已提交 ${r.acceptedCount} 首到 NAS${r.rejectedCount ? `，${r.rejectedCount} 首被拒` : ''}`)
     state.selected.clear()
     $$('#results input[type=checkbox]').forEach((cb) => (cb.checked = false))
     $('#check-all').checked = false
@@ -268,8 +394,9 @@ $('#batch-download').addEventListener('click', async () => {
   }
 })
 
-// 把选中歌曲加入歌单
+// 把选中歌曲加入歌单（仅管理员）
 $('#batch-add-playlist').addEventListener('click', async () => {
+  if (!isAdmin()) return
   const items = selectedItems()
   if (!items.length) return
   let pls
@@ -304,6 +431,7 @@ $('#batch-add-playlist').addEventListener('click', async () => {
 // ---------- 歌单页 ----------
 $('#refresh-playlists').addEventListener('click', loadPlaylists)
 $('#create-playlist').addEventListener('click', async () => {
+  if (!isAdmin()) return
   const name = $('#new-playlist-name').value.trim()
   if (!name) return toast('请输入歌单名称')
   try {
@@ -327,29 +455,38 @@ async function loadPlaylists() {
 function renderPlaylists(pls) {
   $('#playlists-summary').textContent = `共 ${pls.length} 个歌单`
   const c = $('#playlists')
-  if (!pls.length) { c.innerHTML = '<div class="empty">暂无歌单，点上方创建</div>'; return }
+  if (!pls.length) {
+    c.innerHTML = `<div class="empty">${isAdmin() ? '暂无歌单，点上方创建' : '暂无歌单'}</div>`
+    return
+  }
   c.innerHTML = ''
   for (const p of pls) {
     const card = document.createElement('div')
     card.className = 'src-card'
+    const adminBtns = isAdmin()
+      ? `<button data-dl="${p.id}">整单下到 NAS</button><button data-del="${p.id}">删除</button>`
+      : ''
     card.innerHTML = `
       <div class="src-head">
         <div><b>${escapeHtml(p.name)}</b> <span class="badge">${p.count} 首</span></div>
         <div class="src-act">
           <button data-open="${p.id}">查看</button>
-          <button data-dl="${p.id}">整单下载</button>
-          <button data-del="${p.id}">删除</button>
+          <button data-local-pl="${p.id}">打包下载到本地</button>
+          ${adminBtns}
         </div>
       </div>
       ${p.description ? `<div class="src-desc">${escapeHtml(p.description)}</div>` : ''}`
     c.appendChild(card)
   }
   c.querySelectorAll('[data-open]').forEach((b) => b.addEventListener('click', () => openPlaylist(b.dataset.open)))
-  c.querySelectorAll('[data-dl]').forEach((b) => b.addEventListener('click', async () => {
-    try { const r = await fetchJSON(`/api/v1/playlists/${b.dataset.dl}/download`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ quality: $('#quality').value }) }); toast(`已提交 ${r.acceptedCount} 首`) }
-    catch (err) { toast(err.message) }
-  }))
-  c.querySelectorAll('[data-del]').forEach((b) => b.addEventListener('click', () => { if (confirm('确认删除该歌单?')) act(`/api/v1/playlists/${b.dataset.del}`, 'DELETE', '已删除', loadPlaylists) }))
+  c.querySelectorAll('[data-local-pl]').forEach((b) => b.addEventListener('click', () => startPlaylistLocalDownload(b.dataset.localPl, b)))
+  if (isAdmin()) {
+    c.querySelectorAll('[data-dl]').forEach((b) => b.addEventListener('click', async () => {
+      try { const r = await fetchJSON(`/api/v1/playlists/${b.dataset.dl}/download`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ quality: $('#quality').value }) }); toast(`已提交 ${r.acceptedCount} 首到 NAS`) }
+      catch (err) { toast(err.message) }
+    }))
+    c.querySelectorAll('[data-del]').forEach((b) => b.addEventListener('click', () => { if (confirm('确认删除该歌单?')) act(`/api/v1/playlists/${b.dataset.del}`, 'DELETE', '已删除', loadPlaylists) }))
+  }
 }
 
 async function openPlaylist(id) {
@@ -357,22 +494,42 @@ async function openPlaylist(id) {
     const p = await fetchJSON(`/api/v1/playlists/${id}`)
     const detail = $('#playlist-detail')
     detail.hidden = false
-    const rows = (p.items || []).map((it) => `
-      <tr>
-        <td>${escapeHtml(it.name)}</td><td>${escapeHtml(it.singer)}</td>
-        <td>${PLATFORM_NAME[it.platform] || it.platform}</td>
-        <td class="act"><button data-song='${encodeURIComponent(JSON.stringify({ platform: it.platform, musicInfo: it.musicInfo }))}'>下载</button>
-        <button data-rm="${it.id}">移除</button></td>
-      </tr>`).join('')
+    const rows = (p.items || []).map((it) => {
+      const payloadAttr = encodeURIComponent(JSON.stringify({ platform: it.platform, musicInfo: it.musicInfo }))
+      const adminRowBtns = isAdmin()
+        ? `<button data-song="${payloadAttr}">下到 NAS</button> <button data-rm="${it.id}">移除</button>`
+        : ''
+      return `
+        <tr>
+          <td>${escapeHtml(it.name)}</td><td>${escapeHtml(it.singer)}</td>
+          <td>${PLATFORM_NAME[it.platform] || it.platform}</td>
+          <td class="act"><button data-song-local="${payloadAttr}">下载到本地</button> ${adminRowBtns}</td>
+        </tr>`
+    }).join('')
+
     detail.innerHTML = `
-      <h3 style="margin:16px 0 10px">${escapeHtml(p.name)} · ${p.items.length} 首</h3>
-      ${p.items.length ? `<table><thead><tr><th>歌曲</th><th>歌手</th><th>平台</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table>` : '<div class="empty">空歌单，去搜索页勾选歌曲「加入歌单」</div>'}`
-    detail.querySelectorAll('[data-song]').forEach((b) => b.addEventListener('click', async () => {
-      const payload = JSON.parse(decodeURIComponent(b.dataset.song))
-      try { await fetchJSON('/api/v1/download', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...payload, quality: $('#quality').value }) }); toast('已提交下载') }
-      catch (err) { toast(err.message) }
+      <div class="pl-detail-head">
+        <h3>${escapeHtml(p.name)} · ${p.items.length} 首</h3>
+        ${p.items.length ? `<button id="pl-detail-local-all">整单打包下载到本地</button>` : ''}
+      </div>
+      ${p.items.length ? `<table><thead><tr><th>歌曲</th><th>歌手</th><th>平台</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table>` : `<div class="empty">${isAdmin() ? '空歌单，去搜索页勾选歌曲「加入歌单」' : '空歌单'}</div>`}`
+
+    const dlAllBtn = $('#pl-detail-local-all')
+    if (dlAllBtn) dlAllBtn.addEventListener('click', () => startPlaylistLocalDownload(id, dlAllBtn))
+
+    detail.querySelectorAll('[data-song-local]').forEach((b) => b.addEventListener('click', async () => {
+      const payload = JSON.parse(decodeURIComponent(b.dataset.songLocal))
+      await downloadSingleToLocal(payload.platform, payload.musicInfo, b)
     }))
-    detail.querySelectorAll('[data-rm]').forEach((b) => b.addEventListener('click', () => act(`/api/v1/playlists/${id}/items/${b.dataset.rm}`, 'DELETE', '已移除', () => openPlaylist(id))))
+
+    if (isAdmin()) {
+      detail.querySelectorAll('[data-song]').forEach((b) => b.addEventListener('click', async () => {
+        const payload = JSON.parse(decodeURIComponent(b.dataset.song))
+        try { await fetchJSON('/api/v1/download', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...payload, quality: $('#quality').value }) }); toast('已提交下载到 NAS') }
+        catch (err) { toast(err.message) }
+      }))
+      detail.querySelectorAll('[data-rm]').forEach((b) => b.addEventListener('click', () => act(`/api/v1/playlists/${id}/items/${b.dataset.rm}`, 'DELETE', '已移除', () => openPlaylist(id))))
+    }
   } catch (err) { toast(err.message) }
 }
 
@@ -380,6 +537,7 @@ async function openPlaylist(id) {
 $('#refresh-tasks').addEventListener('click', loadTasks)
 
 async function loadTasks() {
+  if (!isAdmin()) return
   try {
     const r = await fetchJSON('/api/v1/tasks')
     renderTasks(r.tasks || [])
@@ -485,6 +643,7 @@ $('#src-file-btn').addEventListener('click', async () => {
 })
 
 async function loadSources() {
+  if (!isAdmin()) return
   try {
     const r = await fetchJSON('/api/v1/sources')
     renderSources(r.sources || [])
@@ -533,6 +692,7 @@ function renderSources(sources) {
 
 // ---------- 设置页 ----------
 async function loadSettings() {
+  if (!isAdmin()) return
   try {
     const s = await fetchJSON('/api/v1/settings')
     renderSettings(s)
@@ -544,8 +704,28 @@ async function loadSettings() {
 function renderSettings(s) {
   const d = s.download, sm = s.smokeTest, bark = sm.alert.bark, sc = sm.alert.serverChan
   const apiKeySet = !!(s.auth && s.auth.apiKeySet)
+  const users = (s.auth && s.auth.users) || []
   const qOpt = (v) => ['flac24bit', 'flac', '320k', '128k'].map((q) => `<option value="${q}" ${q === v ? 'selected' : ''}>${q}</option>`).join('')
+  const userListHtml = users.length
+    ? `<div class="user-list">${users.map((u) => `
+        <div class="user-item">
+          <span><b>${escapeHtml(u.username)}</b> <span class="badge">${escapeHtml(u.role)}</span></span>
+          <button type="button" class="danger" data-del-user="${escapeHtml(u.username)}">删除</button>
+        </div>`).join('')}</div>`
+    : '<div class="hint" style="margin-bottom:10px">暂无普通账号，可在下方新增。</div>'
+
   $('#settings-body').innerHTML = `
+    <div class="set-card">
+      <h3>普通账号管理</h3>
+      <p class="hint" style="margin-bottom:10px">普通账号仅可搜索歌曲、只读查看歌单、下载音乐到本地浏览器（不会写入 NAS，也无法访问任务/音源/设置）。</p>
+      ${userListHtml}
+      <div class="user-add-row">
+        <input type="text" id="new-user-name" placeholder="普通账号用户名" autocomplete="off" />
+        <input type="password" id="new-user-pass" placeholder="密码（至少4位）" autocomplete="new-password" />
+        <button type="button" id="add-user-btn">新增普通账号</button>
+      </div>
+    </div>
+
     <div class="set-card">
       <h3>API Key</h3>
       <div class="set-row">
@@ -567,7 +747,7 @@ function renderSettings(s) {
     </div>
 
     <div class="set-card">
-      <h3>下载设置</h3>
+      <h3>下载设置（NAS 落盘 / 嵌入规范）</h3>
       <div class="set-row"><label>并发数 (1-10)</label><input type="number" id="set-conc" min="1" max="10" value="${d.concurrency}" /></div>
       <div class="set-row"><label>默认音质</label><select id="set-quality">${qOpt(d.defaultQuality)}</select></div>
       <div class="set-row"><label>命名模板</label><input type="text" id="set-tpl" value="${escapeHtml(d.nameTemplate)}" /></div>
@@ -602,12 +782,49 @@ function renderSettings(s) {
       <button id="set-test-notify">测试告警推送</button>
     </div>`
 
+  $('#add-user-btn').addEventListener('click', addNormalUser)
+  $$('[data-del-user]').forEach((b) => {
+    b.addEventListener('click', () => deleteNormalUser(b.dataset.delUser))
+  })
   $('#set-save').addEventListener('click', saveSettings)
   $('#set-test-notify').addEventListener('click', testNotify)
   const genBtn = $('#apikey-gen')
   if (genBtn) genBtn.addEventListener('click', generateApiKey)
   const revokeBtn = $('#apikey-revoke')
   if (revokeBtn) revokeBtn.addEventListener('click', revokeApiKey)
+}
+
+async function addNormalUser() {
+  const username = $('#new-user-name').value.trim()
+  const password = $('#new-user-pass').value
+  if (!username) return toast('请输入用户名')
+  if (!password || password.length < 4) return toast('密码至少 4 位')
+  const btn = $('#add-user-btn')
+  btn.disabled = true
+  try {
+    await fetchJSON('/api/v1/settings/users', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username, password }),
+    })
+    toast(`已新增普通账号: ${username}`)
+    loadSettings()
+  } catch (err) {
+    toast(`新增失败: ${err.message}`)
+  } finally {
+    btn.disabled = false
+  }
+}
+
+async function deleteNormalUser(username) {
+  if (!confirm(`确认删除普通账号「${username}」？`)) return
+  try {
+    await fetchJSON(`/api/v1/settings/users/${encodeURIComponent(username)}`, { method: 'DELETE' })
+    toast(`已删除账号: ${username}`)
+    loadSettings()
+  } catch (err) {
+    toast(`删除失败: ${err.message}`)
+  }
 }
 
 async function generateApiKey() {
@@ -690,6 +907,7 @@ $('#run-smoke').addEventListener('click', async () => {
 })
 
 async function loadHealth() {
+  if (!isAdmin()) return
   try {
     const h = await fetchJSON('/api/v1/health/smoke')
     renderHealth(h)
@@ -705,7 +923,6 @@ function renderHealth(h) {
   const c = $('#health-matrix')
   if (!h.cells.length) { c.innerHTML = '<div class="empty">暂无冒烟数据，点「立即冒烟测试」</div>'; return }
 
-  // 按音源分组，平台为列
   const bySource = {}
   const platforms = new Set()
   for (const cell of h.cells) {
@@ -731,10 +948,26 @@ function renderHealth(h) {
   c.innerHTML = html
 }
 
-// ---------- 鉴权（登出按钮 + 401 跳登录） ----------
+// ---------- 鉴权（角色视图隔离 + 登出按钮 + 401 跳登录） ----------
+function applyRoleVisibility() {
+  const admin = isAdmin()
+  $$('[data-admin-only="1"]').forEach((el) => {
+    el.hidden = !admin
+  })
+  const badge = $('#user-badge')
+  if (state.username) {
+    badge.hidden = false
+    badge.textContent = admin ? `${state.username} (管理员)` : `${state.username} (普通账号)`
+  }
+}
+
 async function initAuth() {
   try {
     const r = await fetchJSON('/api/v1/auth/status')
+    state.role = r.role || 'admin'
+    state.username = r.username || ''
+    state.authReady = true
+    applyRoleVisibility()
     if (r.enabled) {
       const btn = $('#logout-btn')
       btn.hidden = false

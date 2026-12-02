@@ -15,6 +15,7 @@ Ro 的完整 HTTP API 参考。所有接口以 `/api/v1` 为前缀，返回 `app
 - [1. 认证 Auth](#1-认证-auth)
 - [2. 搜索 Search](#2-搜索-search)
 - [3. 下载与任务 Download / Tasks](#3-下载与任务-download--tasks)
+- [3.5 本地下载 Local Download](#35-本地下载-local-download)
 - [4. 音源管理 Sources](#4-音源管理-sources)
 - [5. 设置 Settings](#5-设置-settings)
 - [6. 实时事件 SSE](#6-实时事件-sse)
@@ -48,7 +49,16 @@ Authorization: Bearer ro_xxxxxxxxxxxxxxxx
 
 **未授权行为**：`/api/*` 返回 `401 JSON`；其它路径 `302` 跳转 `/login.html`。
 
-> `auth.enabled: false` 时全部放行，适合纯内网可信环境。
+### 角色与权限控制（RBAC）
+
+- **`admin`（管理员）**：通过 `auth.webLogin` 账号或 API Key 登录，可访问全部接口。
+- **`user`（普通账号）**：配置于 `auth.users`（可在「设置 → 普通账号管理」增删）。仅允许调用以下接口，其余 `/api/*` 一律返回 **`403`**（`权限不足：普通账号仅支持搜索、查看歌单与下载到本地`）：
+  - 认证：`POST /api/v1/auth/logout`、`GET /api/v1/auth/status`
+  - 搜索：`GET /api/v1/search*`
+  - 只读歌单：`GET /api/v1/playlists`、`GET /api/v1/playlists/:id`
+  - 浏览器本地下载：`POST /api/v1/local-download`、`POST /api/v1/local-download/batch`、`POST /api/v1/playlists/:id/local-download`、`GET /api/v1/local-download/jobs/:id`、`GET /api/v1/local-download/file/:token`
+
+> `auth.enabled: false` 时全部放行（视作 `admin`），适合纯内网可信环境。
 
 ---
 
@@ -63,7 +73,7 @@ Authorization: Bearer ro_xxxxxxxxxxxxxxxx
 { "username": "admin", "password": "admin" }
 ```
 
-**响应 200**：`{ "ok": true }`（并 `Set-Cookie: ro_sess=...`）
+**响应 200**：`{ "ok": true, "username": "admin", "role": "admin" }`（并 `Set-Cookie: ro_sess=...`；普通账号登录返回 `"role": "user"`）
 
 **错误**：
 - `400` `{ "error": "尚未设置登录密码..." }`（config 里未设密码）
@@ -85,8 +95,15 @@ curl -c cookie.txt -X POST http://127.0.0.1:23330/api/v1/auth/login \
 
 **响应 200**：
 ```json
-{ "enabled": true, "authenticated": false, "passwordConfigured": true }
+{
+  "enabled": true,
+  "authenticated": false,
+  "passwordConfigured": true,
+  "username": null,
+  "role": null
+}
 ```
+已登录时 `username` 为当前用户名，`role` 为 `"admin"` 或 `"user"`。
 
 ---
 
@@ -250,6 +267,75 @@ curl -b cookie.txt -X POST http://127.0.0.1:23330/api/v1/download \
 
 ---
 
+## 3.5 本地下载 Local Download
+
+将音频下载至服务端临时目录（`os.tmpdir()`），按当前设置嵌入封面与歌词后直接推送到浏览器；**不会写入 `download.dir`，也不会写入 SQLite `download_tasks` 表**。
+
+- **临时文件生命周期**：单文件 `token` 有效期 **5 分钟**，响应关闭后 **15 秒**自动清理临时目录；批量任务元信息保留 **10 分钟**。
+- **并发与上限**：批量接口单次最多 **100** 首，同时运行中的批量打包任务上限为 **3** 个（超出返回 `429`）；单曲或多首中仅 1 首成功时直接返回音频文件（`isZip: false`），2 首及以上打包为无压缩（STORE）`.zip`。
+- **归属校验**：普通账号只能访问自己发起的 `jobId` 和 `token`（越权返回 `403`）。
+
+### POST /api/v1/local-download
+
+准备单曲本地下载。
+
+**请求体**：`{ "platform": "kw", "musicInfo": { ... }, "quality": "flac" }`（`quality` 可选，默认取 `download.defaultQuality`）。
+
+**响应 200**：
+```json
+{
+  "token": "b4d8...",
+  "fileName": "晴天 - 周杰伦.flac",
+  "fileSize": 28451920,
+  "format": "flac",
+  "actualQuality": "flac",
+  "warnings": []
+}
+```
+
+### POST /api/v1/local-download/batch
+
+异步准备批量本地下载（最多 100 首）。
+
+**请求体**：`{ "items": [ { "platform": "kw", "musicInfo": { ... }, "quality": "flac" } ], "quality": "flac", "archiveName": "我的歌单" }`
+
+**响应 202**：`{ "jobId": "...", "status": "pending", "total": 10 }`
+
+### POST /api/v1/playlists/:id/local-download
+
+异步打包本地已有歌单的全部歌曲（最多 100 首；`archiveName` 自动取歌单名称）。请求体可选 `{ "quality": "flac" }`。
+
+**响应 202**：`{ "jobId": "...", "status": "pending", "total": 12 }`
+
+### GET /api/v1/local-download/jobs/:id
+
+查询批量/歌单本地打包进度。
+
+**响应 200**：
+```json
+{
+  "id": "...",
+  "status": "ready",
+  "total": 10,
+  "completed": 10,
+  "failed": 0,
+  "currentName": "晴天 - 周杰伦",
+  "token": "b4d8...",
+  "fileName": "我的歌单.zip",
+  "fileSize": 291234560,
+  "isZip": true,
+  "failures": [],
+  "error": null
+}
+```
+`status` 取值：`pending` / `processing` / `ready` / `failed`。
+
+### GET /api/v1/local-download/file/:token
+
+浏览器拉取已准备好的音频文件或 `.zip` 压缩包。返回二进制文件流，附带 `Content-Disposition: attachment` 与 `Cache-Control: no-store`。
+
+---
+
 ## 4. 音源管理 Sources
 
 ### GET /api/v1/sources
@@ -299,7 +385,7 @@ curl -b cookie.txt -X POST http://127.0.0.1:23330/api/v1/sources/upload \
 
 ## 5. 设置 Settings
 
-> **安全**：`apiKey` 与 `webLogin.password` 永不回传明文，只回传是否已设置（布尔）。空字符串的密钥字段视为「不修改」。
+> **安全**：`apiKey`、`webLogin.password` 与 `users[].password` 永不回传明文，只回传是否已设置（布尔）或用户名与角色。空字符串的密钥字段视为「不修改」。
 
 ### GET /api/v1/settings
 
@@ -307,7 +393,11 @@ curl -b cookie.txt -X POST http://127.0.0.1:23330/api/v1/sources/upload \
 
 ```json
 {
-  "auth": { "apiKeySet": true },
+  "auth": {
+    "apiKeySet": true,
+    "adminUsername": "admin",
+    "users": [ { "username": "guest", "role": "user" } ]
+  },
   "download": { "concurrency": 3, "defaultQuality": "flac", "nameTemplate": "{name} - {singer}", "embedCover": true, "embedLyric": true, "coverSize": 500 },
   "smokeTest": { "enabled": true, "cron": "0 6 * * *", "keyword": "周杰伦", "checkLyric": true, "checkPic": true, "alertThreshold": 2,
     "alert": { "bark": { "enabled": false, "serverUrl": "https://api.day.app", "deviceKeySet": false }, "serverChan": { "enabled": false, "sendKeySet": false } } }
@@ -341,6 +431,14 @@ curl -b cookie.txt -X PATCH http://127.0.0.1:23330/api/v1/settings \
 ### DELETE /api/v1/settings/apikey
 
 撤销当前 API Key。响应 `{ "ok": true, "apiKeySet": false }`。
+
+### POST /api/v1/settings/users
+
+新增普通账号（`role: "user"`），写入 `config.yaml` 的 `auth.users` 并即时生效。请求体 `{ "username": "guest", "password": "your_password" }`（用户名 1–32 字符且不能与管理员或已有用户重名，密码至少 4 位）。响应返回更新后的脱敏配置视图（`safeView`）。
+
+### DELETE /api/v1/settings/users/:username
+
+删除指定普通账号，写入 `config.yaml` 并立即销毁该账号的所有活跃 session（使已登录会话即时返回 `401`）。响应返回更新后的脱敏配置视图（`safeView`）；用户不存在返回 `404`。
 
 ### POST /api/v1/settings/notify/test
 
@@ -412,8 +510,10 @@ es.addEventListener('task:completed', e => console.log('完成', JSON.parse(e.da
 |---|---|
 | `400` | 参数缺失或非法 |
 | `401` | 未授权（未登录 / API Key 无效）|
-| `404` | 资源不存在（任务/音源）|
-| `409` | 状态冲突（任务不可重试/取消）|
+| `403` | 权限不足（如普通账号访问 NAS/管理接口或他人本地下载任务）|
+| `404` | 资源不存在（任务/音源/用户）|
+| `409` | 状态冲突（任务不可重试/取消，或用户名已存在）|
+| `429` | 并发本地打包任务数超限（或触发限流）|
 | `201` | 创建成功（下载任务/音源导入）|
 
 ---

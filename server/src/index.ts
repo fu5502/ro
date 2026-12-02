@@ -7,6 +7,7 @@ import { logger } from './core/logger.js'
 import { statusRoutes } from './routes/status.js'
 import { searchRoutes } from './routes/search.js'
 import { downloadRoutes } from './routes/download.js'
+import { localDownloadRoutes } from './routes/local-download.js'
 import { sseRoutes } from './routes/sse.js'
 import { sourceRoutes } from './routes/sources.js'
 import { playlistRoutes } from './routes/playlists.js'
@@ -42,6 +43,7 @@ async function main(): Promise<void> {
   await app.register(statusRoutes)
   await app.register(searchRoutes)
   await app.register(downloadRoutes)
+  await app.register(localDownloadRoutes)
   await app.register(sseRoutes)
   await app.register(sourceRoutes)
   await app.register(playlistRoutes)

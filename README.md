@@ -33,8 +33,10 @@
 - **5 平台**：kw(酷我) / kg(酷狗) / tx(QQ音乐) / wy(网易云) / mg(咪咕)
 - **四维度搜索**：歌曲名 / 歌手 / 专辑 / 歌单；支持单平台与聚合(全平台)
 - **下载全链路**：流式下载 + 元数据/歌词/封面嵌入（FLAC / MP3），SQLite 记录任务
+- **浏览器本地下载（方案 A）**：支持下载到服务端临时目录并嵌入封面/歌词后推送至用户浏览器；单曲直下、批量/整张歌单打包无压缩（STORE）ZIP，拉取完成或过期后自动清理，**不写入服务端下载目录及任务表**
 - **跨平台换源兜底**：主平台音质降级链全失败 → `findMusic` 跨平台匹配同款 → 逐候选平台重试
-- **歌单**：本地歌单管理 + 整单批量下载
+- **歌单**：本地歌单管理 + 整单批量下载到服务端或打包下载到本地
+- **多账号权限隔离（RBAC）**：支持管理员（`admin`）与普通账号（`user`）；普通账号仅可搜索、只读查看歌单并下载到本地浏览器，禁止写入 NAS、管理歌单、查看任务或改动设置
 - **音源管理**：本地文件上传 + 在线 URL 导入 + 热重载
 - **实时进度**：SSE 推送任务状态
 - **健康冒烟测试**：定时跑真实下载链路，平台×音源矩阵 + Bark/Server酱 告警
@@ -54,7 +56,7 @@ ro/
 │       │   ├── source-engine/   # 音源引擎（双层沙箱、热重载、音质降级链）
 │       │   ├── adapters/        # 5 平台适配器（musicSearch/songList/lyric/pic）
 │       │   ├── search/          # 搜索服务（单平台 + aggregate）
-│       │   ├── download/        # 下载队列（p-queue）
+│       │   ├── download/        # 下载队列（p-queue）+ 本地浏览器下载与 ZIP 打包（local.ts）
 │       │   ├── orchestrator/    # 取 URL 两段式编排 + 换源兜底
 │       │   ├── db/              # better-sqlite3（任务/歌单/冒烟）
 │       │   ├── notify/          # Bark + Server酱 告警
@@ -63,7 +65,7 @@ ro/
 │       │   ├── rate-limit.ts    # 内存固定窗口限流
 │       │   ├── config.ts        # config.yaml 加载 + 运行时 patch
 │       │   └── events.ts        # 事件总线（供 SSE）
-│       └── routes/         # REST 路由
+│       └── routes/              # REST 路由（含 local-download.ts 本地下载路由）
 ├── web/                   # 原生 HTML/CSS/JS 后台（6 页）
 ├── data/                  # 运行数据（volume 映射宿主机）
 │   ├── downloads/          # 下载的音乐文件
@@ -236,6 +238,11 @@ auth:
   webLogin:
     username: admin
     password: ""         # 【必设】空密码禁止登录，首次务必设置
+  # 普通账号列表（仅支持搜索、只读歌单与下载到本地，不可操作 NAS 下载及系统设置）
+  users: []
+  #  - username: guest
+  #    password: guest_password
+  #    role: user
 
 download:
   dir: data/downloads    # 相对项目根解析
@@ -288,7 +295,7 @@ log:
 | `RO_CONFIG` | 指定 config.yaml 路径（默认项目根） |
 | `RO_DB_DIR` | SQLite 目录（默认 `data/db`） |
 
-> **安全提示**：密钥类字段（`apiKey` / `webLogin.password` / `deviceKey` / `sendKey`）经 API 读取时**只回传是否已设置的布尔值，绝不回明文**；PATCH 时传空串表示「不修改」。
+> **安全提示**：密钥类字段（`apiKey` / `webLogin.password` / `users[].password` / `deviceKey` / `sendKey`）经 API 读取时**只回传是否已设置的布尔值或用户名与角色，绝不回明文**；PATCH 时传空串表示「不修改」。
 
 ---
 
@@ -326,9 +333,9 @@ Ro 不内置音源，需导入 lx-music 格式的音源脚本(`.js`)。三种方
 
 | 方法 | 路径 | 说明 | Body / 参数 |
 |---|---|---|---|
-| POST | `/auth/login` | 登录，成功设 `ro_sess` Cookie | `{ username, password }` |
+| POST | `/auth/login` | 登录，成功设 `ro_sess` Cookie | `{ username, password }`（返回 `{ ok, username, role }`）|
 | POST | `/auth/logout` | 登出，清 Cookie | — |
-| GET | `/auth/status` | 鉴权状态 | 返回 `{ enabled, authenticated, passwordConfigured }` |
+| GET | `/auth/status` | 鉴权状态 | 返回 `{ enabled, authenticated, passwordConfigured, username, role }` |
 
 ### 状态 Status
 
@@ -359,6 +366,16 @@ Ro 不内置音源，需导入 lx-music 格式的音源脚本(`.js`)。三种方
 | DELETE | `/tasks/:id` | 删除记录 | — |
 
 > `musicInfo` 至少需含 `songmid` 与 `name`。任务状态：`pending / active / completed / completed_with_warnings / failed / canceled`。
+
+### 本地下载 Local Download（不写入服务端曲库 / 任务表）
+
+| 方法 | 路径 | 说明 | Body / 返回 |
+|---|---|---|---|
+| POST | `/local-download` | 准备单曲本地下载（嵌入封面/歌词）| `{ platform, musicInfo, quality? }` → `{ token, fileName, fileSize, format, actualQuality }` |
+| POST | `/local-download/batch` | 启动批量本地打包任务（≤100 首）| `{ items, quality?, archiveName? }` → `202 { jobId, status, total }` |
+| POST | `/playlists/:id/local-download` | 启动歌单整单本地打包（≤100 首）| `{ quality? }` → `202 { jobId, status, total }` |
+| GET | `/local-download/jobs/:id` | 查询批量打包进度与取件 `token` | `{ status, total, completed, failed, currentName, token, fileName, fileSize, isZip, failures, error }` |
+| GET | `/local-download/file/:token` | 浏览器拉取单曲或 `.zip` 包 | 返回文件流（`Content-Disposition: attachment`），拉取后自动延迟清理临时目录 |
 
 ### 歌单 Playlists
 
@@ -391,6 +408,8 @@ Ro 不内置音源，需导入 lx-music 格式的音源脚本(`.js`)。三种方
 |---|---|---|---|
 | GET | `/settings` | 脱敏配置视图（不含密钥明文）| — |
 | PATCH | `/settings` | 局部更新（下载/告警/冒烟）| 见下 |
+| POST | `/settings/users` | 新增普通账号（仅管理员）| `{ username, password }` |
+| DELETE | `/settings/users/:username` | 删除普通账号并立即注销其会话 | — |
 | POST | `/settings/apikey/generate` | 生成新 API Key（**仅此次返回明文**）| — |
 | DELETE | `/settings/apikey` | 撤销当前 API Key | — |
 | POST | `/settings/notify/test` | 测试告警推送 | `{ title?, body? }` |
@@ -437,8 +456,15 @@ es.addEventListener('task:progress', (e) => console.log(JSON.parse(e.data)))
 
 两种通行方式（`auth.enabled=false` 时全放行）：
 
-### 1. Web 登录
+### 1. Web 登录与多账号权限隔离（RBAC）
 用户名 + 密码 → 签发内存 session token → 写 `HttpOnly` Cookie（`ro_sess`，7 天）。重启服务 session 失效，重新登录即可。
+
+- **管理员（`admin`）**：使用 `auth.webLogin` 账号或 API Key 登录，拥有全部权限（NAS 下载、任务管理、歌单增删改、音源、设置与账号管理）。
+- **普通账号（`user`）**：可在 Web **「设置」→「普通账号管理」** 中新增/删除（自动落盘至 `config.yaml` 的 `auth.users` 并即时生效，无需重启）。普通账号仅保留：
+  - 歌曲 / 歌单搜索（`GET /api/v1/search*`）
+  - 只读查看现有歌单（`GET /api/v1/playlists`、`GET /api/v1/playlists/:id`）
+  - 浏览器本地下载（`POST/GET /api/v1/local-download*`、`POST /api/v1/playlists/:id/local-download`）
+  - 其余写入 NAS、修改歌单、任务列表、音源、设置、SSE 与系统状态接口均返回 `403`。
 
 > **空密码禁止登录**：首次部署务必在 `config.yaml` 设 `auth.webLogin.password`。
 

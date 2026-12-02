@@ -1,24 +1,22 @@
 /**
- * 鉴权路由 + 全局守卫钩子
+ * 鉴权路由 + 全局守卫钩子（含 admin / user 角色隔离）
  *
  *  POST /api/v1/auth/login   { username, password } → 设 Cookie
  *  POST /api/v1/auth/logout  → 清 Cookie
- *  GET  /api/v1/auth/status  → { enabled, authenticated, passwordConfigured }
- *
- * 全局 onRequest 钩子：
- *   - auth.enabled=false → 全放行
- *   - 白名单路径（登录页/登录接口/静态登录资源）放行
- *   - 其余：校验 session cookie 或 api key，失败则
- *       · /api/* → 401 JSON
- *       · 其它   → 302 跳 /login.html
+ *  GET  /api/v1/auth/status  → { enabled, authenticated, passwordConfigured, username, role }
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
-// 注意：守卫钩子必须装在「根 app」上才全局生效（见 index.ts registerAuthGuard），
-// 若通过 app.register(authRoutes) 注册，钩子会被 Fastify 封装、只作用于本插件内的路由。
 import { config } from '../core/config.js'
 import {
-  SESSION_COOKIE, verifyLogin, createSession, destroySession,
-  validateSession, verifyApiKey, parseCookie, isPasswordConfigured,
+  SESSION_COOKIE,
+  verifyLogin,
+  createSession,
+  destroySession,
+  validateSession,
+  verifyApiKey,
+  parseCookie,
+  isPasswordConfigured,
+  type AuthContext,
 } from '../core/auth/index.js'
 
 // 无需鉴权即可访问的路径（登录闭环 + 登录页资源）
@@ -30,6 +28,30 @@ const PUBLIC_PATHS = new Set<string>([
   '/api/v1/auth/status',
   '/favicon.ico',
 ])
+
+const USER_EXACT_ALLOWED = new Set<string>([
+  'POST /api/v1/auth/logout',
+  'GET /api/v1/auth/status',
+  'GET /api/v1/search',
+  'GET /api/v1/search/aggregate',
+  'GET /api/v1/search/songlist',
+  'GET /api/v1/search/songlist/aggregate',
+  'GET /api/v1/search/songlist/detail',
+  'GET /api/v1/playlists',
+  'POST /api/v1/local-download',
+  'POST /api/v1/local-download/batch',
+])
+
+/** 判断普通账号（role=user）是否允许访问该 API 路由 */
+function isUserAllowedApi(method: string, url: string): boolean {
+  const m = method.toUpperCase()
+  if (USER_EXACT_ALLOWED.has(`${m} ${url}`)) return true
+  if (m === 'GET' && /^\/api\/v1\/playlists\/[^/]+$/.test(url)) return true
+  if (m === 'POST' && /^\/api\/v1\/playlists\/[^/]+\/local-download$/.test(url)) return true
+  if (m === 'GET' && /^\/api\/v1\/local-download\/jobs\/[^/]+$/.test(url)) return true
+  if (m === 'GET' && /^\/api\/v1\/local-download\/file\/[^/]+$/.test(url)) return true
+  return false
+}
 
 function getToken(req: FastifyRequest): string | undefined {
   return parseCookie(req.headers.cookie, SESSION_COOKIE)
@@ -43,14 +65,26 @@ function getApiKey(req: FastifyRequest): string | undefined {
   return undefined
 }
 
-function isAuthed(req: FastifyRequest): boolean {
-  return validateSession(getToken(req)) || verifyApiKey(getApiKey(req))
+export function getAuthContext(req: FastifyRequest): AuthContext | null {
+  if (!config.auth.enabled) {
+    return {
+      authenticated: true,
+      username: config.auth.webLogin.username || 'admin',
+      role: 'admin',
+    }
+  }
+  const sess = validateSession(getToken(req))
+  if (sess) {
+    return { authenticated: true, username: sess.username, role: sess.role }
+  }
+  if (verifyApiKey(getApiKey(req))) {
+    return { authenticated: true, username: 'api-key', role: 'admin' }
+  }
+  return null
 }
 
 /**
  * 在根 app 上安装全局鉴权守卫（须在注册业务路由/静态资源前调用）。
- * 参数用 any：主 app 通过 loggerInstance 定制了 logger 泛型，与默认
- * FastifyInstance 泛型不兼容，这里只用到 addHook('onRequest')，放宽即可。
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function registerAuthGuard(app: any): void {
@@ -58,12 +92,18 @@ export function registerAuthGuard(app: any): void {
     if (!config.auth.enabled) return
     const url = (req.raw.url ?? '').split('?')[0]!
     if (PUBLIC_PATHS.has(url)) return
-    if (isAuthed(req)) return
 
-    if (url.startsWith('/api/')) {
-      return reply.code(401).send({ error: '未授权，请先登录或提供有效 API Key' })
+    const ctx = getAuthContext(req)
+    if (!ctx) {
+      if (url.startsWith('/api/')) {
+        return reply.code(401).send({ error: '未授权，请先登录或提供有效 API Key' })
+      }
+      return reply.redirect('/login.html')
     }
-    return reply.redirect('/login.html')
+
+    if (ctx.role === 'user' && url.startsWith('/api/') && !isUserAllowedApi(req.method, url)) {
+      return reply.code(403).send({ error: '权限不足：普通账号仅支持搜索、查看歌单与下载到本地' })
+    }
   })
 }
 
@@ -73,13 +113,13 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
     if (!isPasswordConfigured()) {
       return reply.code(400).send({ error: '尚未设置登录密码，请在 config.yaml 的 auth.webLogin.password 配置后重启' })
     }
-    if (!verifyLogin(body.username ?? '', body.password ?? '')) {
+    const verified = verifyLogin(body.username ?? '', body.password ?? '')
+    if (!verified.ok) {
       return reply.code(401).send({ error: '用户名或密码错误' })
     }
-    const token = createSession()
-    const secure = ''
-    reply.header('Set-Cookie', `${SESSION_COOKIE}=${token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${7 * 24 * 60 * 60}${secure}`)
-    return { ok: true }
+    const token = createSession(verified.username, verified.role)
+    reply.header('Set-Cookie', `${SESSION_COOKIE}=${token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${7 * 24 * 60 * 60}`)
+    return { ok: true, username: verified.username, role: verified.role }
   })
 
   app.post('/api/v1/auth/logout', async (req, reply) => {
@@ -89,10 +129,13 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
   })
 
   app.get('/api/v1/auth/status', async (req) => {
+    const ctx = getAuthContext(req)
     return {
       enabled: config.auth.enabled,
-      authenticated: !config.auth.enabled || isAuthed(req),
+      authenticated: Boolean(ctx),
       passwordConfigured: isPasswordConfigured(),
+      username: ctx?.username ?? null,
+      role: ctx?.role ?? null,
     }
   })
 }

@@ -47,7 +47,7 @@ function guessFormat(url: string, contentType?: string): { ext: string; format: 
   return { ext: 'mp3', format: 'mp3' }
 }
 
-function sanitizeFilename(name: string): string {
+export function sanitizeFilename(name: string): string {
   return name.replace(/[/\\:*?"<>|]/g, '_').replace(/\s+/g, ' ').trim().slice(0, 200)
 }
 
@@ -123,6 +123,11 @@ async function embedFlac(filePath: string, meta: DownloadMeta, cover: Buffer | n
   )
 }
 
+export interface DownloadOptions {
+  targetDir?: string
+  fileBaseName?: string
+}
+
 export const downloader = {
   /**
    * 下载并嵌入元数据。part-fail 语义：下载成功但封面/标签失败 → warnings 非空。
@@ -133,13 +138,17 @@ export const downloader = {
     meta: DownloadMeta,
     musicInfo: MusicInfo,
     onProgress?: DownloadProgress,
+    options?: DownloadOptions,
   ): Promise<DownloadOutcome> {
     void musicInfo
     const warnings: string[] = []
-    const dir = config.download.dir
+    const dir = options?.targetDir ?? config.download.dir
     fs.mkdirSync(dir, { recursive: true })
 
-    const baseName = renderName(config.download.nameTemplate, meta) || `${meta.name} - ${meta.singer}`
+    const baseName =
+      sanitizeFilename(options?.fileBaseName ?? '') ||
+      renderName(config.download.nameTemplate, meta) ||
+      `${meta.name} - ${meta.singer}`
 
     // 先下到临时文件，拿到 content-type 再定扩展名
     const tmpPath = path.join(dir, `.tmp-${Date.now()}-${Math.random().toString(36).slice(2)}`)

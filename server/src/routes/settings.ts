@@ -8,7 +8,8 @@
  */
 import crypto from 'node:crypto'
 import type { FastifyInstance } from 'fastify'
-import { config, patchConfig } from '../core/config.js'
+import { config, patchConfig, saveConfig } from '../core/config.js'
+import { destroySessionsByUsername } from '../core/auth/index.js'
 import { notify } from '../core/notify/index.js'
 import { downloadQueue } from '../core/download/queue.js'
 import { rescheduleSmoke } from '../core/smoke/scheduler.js'
@@ -21,6 +22,11 @@ function safeView() {
     auth: {
       // 只回传是否已设置 API Key，绝不回传明文（明文仅在生成的那一次响应里出现）
       apiKeySet: !!config.auth.apiKey,
+      adminUsername: config.auth.webLogin.username,
+      users: (config.auth.users ?? []).map((u) => ({
+        username: u.username,
+        role: u.role === 'admin' ? 'admin' : 'user',
+      })),
     },
     download: {
       concurrency: config.download.concurrency,
@@ -117,6 +123,40 @@ export async function settingsRoutes(app: FastifyInstance): Promise<void> {
   app.delete('/api/v1/settings/apikey', async () => {
     patchConfig({ auth: { apiKey: '' } })
     return { ok: true, apiKeySet: false }
+  })
+
+  // 新增普通账号（落盘 config.yaml，立即生效无需重启）
+  app.post<{ Body: { username?: string; password?: string } }>('/api/v1/settings/users', async (req, reply) => {
+    const username = (req.body?.username ?? '').trim()
+    const password = req.body?.password ?? ''
+    if (!username || username.length > 64) {
+      return reply.code(400).send({ error: '用户名不能为空且长度不超过 64' })
+    }
+    if (!password || password.length < 4) {
+      return reply.code(400).send({ error: '密码至少需要 4 位' })
+    }
+    if (username === config.auth.webLogin.username) {
+      return reply.code(409).send({ error: '不能与管理员用户名重复' })
+    }
+    const users = config.auth.users ?? (config.auth.users = [])
+    if (users.some((u) => u.username === username)) {
+      return reply.code(409).send({ error: '该用户名已存在' })
+    }
+    users.push({ username, password, role: 'user' })
+    saveConfig(config)
+    return reply.code(201).send({ username, role: 'user' })
+  })
+
+  // 删除普通账号
+  app.delete<{ Params: { username: string } }>('/api/v1/settings/users/:username', async (req, reply) => {
+    const target = req.params.username
+    const users = config.auth.users ?? []
+    const idx = users.findIndex((u) => u.username === target)
+    if (idx === -1) return reply.code(404).send({ error: '账号不存在' })
+    users.splice(idx, 1)
+    saveConfig(config)
+    destroySessionsByUsername(target)
+    return { ok: true, deleted: target }
   })
 
   app.post<{ Body: { title?: string; body?: string } }>('/api/v1/settings/notify/test', async (req) => {

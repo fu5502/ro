@@ -7,12 +7,21 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 // server/src/core → 项目根目录 ro/
 export const ROOT_DIR = path.resolve(__dirname, '../../..')
 
+export type UserRole = 'admin' | 'user'
+
+export interface AuthUserConfig {
+  username: string
+  password: string
+  role?: UserRole
+}
+
 export interface RoConfig {
   server: { host: string; port: number }
   auth: {
     enabled: boolean
     apiKey: string
     webLogin: { username: string; password: string }
+    users?: AuthUserConfig[]
   }
   download: {
     dir: string
@@ -53,6 +62,7 @@ function applyEnvOverrides(cfg: RoConfig): void {
 export function loadConfig(): RoConfig {
   const raw = fs.readFileSync(CONFIG_PATH, 'utf8')
   const cfg = YAML.parse(raw) as RoConfig
+  if (!Array.isArray(cfg.auth.users)) cfg.auth.users = []
   applyEnvOverrides(cfg)
   // 相对路径统一相对项目根目录解析
   cfg.download.dir = path.resolve(ROOT_DIR, cfg.download.dir)

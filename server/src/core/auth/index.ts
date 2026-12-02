@@ -1,23 +1,30 @@
 /**
- * 鉴权 — 个人自用 / 局域网部署的轻量方案
+ * 鉴权 — 支持管理员（admin）与普通用户（user）的轻量多账号方案
  *
  * 两种通行方式：
  *   1. Web 登录：用户名+密码 → 签发内存 session token，写 HttpOnly Cookie（ro_sess）
- *   2. API Key：请求头 x-api-key 或 Authorization: Bearer <key> —— 给脚本/自动化用
+ *   2. API Key：请求头 x-api-key 或 Authorization: Bearer <key>（视作 admin）
  *
- * 关闭鉴权（config.auth.enabled=false）时全部放行。
- * 局域网自用，不追求高强度：session 存内存，重启即失效（重新登录即可）。
+ * 关闭鉴权（config.auth.enabled=false）时全部放行（视作 admin）。
  */
 import crypto from 'node:crypto'
-import { config } from '../config.js'
+import { config, type UserRole } from '../config.js'
 
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000 // 7 天
 export const SESSION_COOKIE = 'ro_sess'
 
-interface Session {
+export interface Session {
   token: string
+  username: string
+  role: UserRole
   createdAt: number
   expiresAt: number
+}
+
+export interface AuthContext {
+  authenticated: boolean
+  username: string
+  role: UserRole
 }
 
 const sessions = new Map<string, Session>()
@@ -27,35 +34,61 @@ function sweep(): void {
   for (const [t, s] of sessions) if (s.expiresAt <= now) sessions.delete(t)
 }
 
-/** 校验 Web 登录凭据（时间安全比较） */
-export function verifyLogin(username: string, password: string): boolean {
-  const u = config.auth.webLogin.username
-  const p = config.auth.webLogin.password
-  if (!u || !p) return false // 未设置密码时禁止登录（引导用户先配密码）
-  return safeEqual(username, u) && safeEqual(password, p)
+/** 校验 Web 登录凭据（时间安全比较），命中返回用户名与角色 */
+export function verifyLogin(
+  username: string,
+  password: string,
+): { ok: true; username: string; role: UserRole } | { ok: false } {
+  const adminUser = config.auth.webLogin.username
+  const adminPass = config.auth.webLogin.password
+  if (adminUser && adminPass && safeEqual(username, adminUser) && safeEqual(password, adminPass)) {
+    return { ok: true, username: adminUser, role: 'admin' }
+  }
+
+  for (const u of config.auth.users ?? []) {
+    if (!u?.username || !u?.password) continue
+    if (safeEqual(username, u.username) && safeEqual(password, u.password)) {
+      return {
+        ok: true,
+        username: u.username,
+        role: u.role === 'admin' ? 'admin' : 'user',
+      }
+    }
+  }
+  return { ok: false }
 }
 
 /** 签发新 session，返回 token */
-export function createSession(): string {
+export function createSession(username: string, role: UserRole): string {
   sweep()
   const token = crypto.randomBytes(32).toString('hex')
   const now = Date.now()
-  sessions.set(token, { token, createdAt: now, expiresAt: now + SESSION_TTL_MS })
+  sessions.set(token, { token, username, role, createdAt: now, expiresAt: now + SESSION_TTL_MS })
   return token
 }
 
-/** 校验 session token 是否有效 */
-export function validateSession(token: string | undefined): boolean {
-  if (!token) return false
+/** 校验 session token 是否有效，有效则返回 Session */
+export function validateSession(token: string | undefined): Session | undefined {
+  if (!token) return undefined
   const s = sessions.get(token)
-  if (!s) return false
-  if (s.expiresAt <= Date.now()) { sessions.delete(token); return false }
-  return true
+  if (!s) return undefined
+  if (s.expiresAt <= Date.now()) {
+    sessions.delete(token)
+    return undefined
+  }
+  return s
 }
 
 /** 销毁 session（登出） */
 export function destroySession(token: string | undefined): void {
   if (token) sessions.delete(token)
+}
+
+/** 注销指定用户的所有活跃 session（删除账号时调用） */
+export function destroySessionsByUsername(username: string): void {
+  for (const [t, s] of sessions) {
+    if (s.username === username) sessions.delete(t)
+  }
 }
 
 /** 校验 API Key */
@@ -67,7 +100,8 @@ export function verifyApiKey(key: string | undefined): boolean {
 
 /** 是否已配置密码（前端登录页据此提示） */
 export function isPasswordConfigured(): boolean {
-  return Boolean(config.auth.webLogin.password)
+  if (config.auth.webLogin.password) return true
+  return (config.auth.users ?? []).some((u) => Boolean(u?.username && u?.password))
 }
 
 function safeEqual(a: string, b: string): boolean {
